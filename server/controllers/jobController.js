@@ -1,4 +1,6 @@
-import supabase from "../utils/supabaseClient.js";
+import Job from "../models/Job.js";
+import Application from "../models/Application.js";
+import User from "../models/User.js";
 
 
 export const createJob = async (req, res) => {
@@ -42,32 +44,22 @@ export const createJob = async (req, res) => {
             });
         }
 
-        const { data, error } = await supabase
-            .from("jobs")
-            .insert([
-                {
-                    recruiter_id: user.id,
-                    title,
-                    description,
-                    location,
-                    salary,
-                    scheduled_at,
-                    ends_at,
-                    status: "open",
-                    capacity,
-                    max_applications: max_applications || capacity * 5, // 🔥 better default
-                },
-            ])
-            .select()
-            .single();
-
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
+        const data = await Job.create({
+            recruiter_id: user.id,
+            title,
+            description,
+            location,
+            salary,
+            scheduled_at,
+            ends_at,
+            status: "open",
+            capacity,
+            max_applications: max_applications || capacity * 5, // 🔥 better default
+        });
 
         return res.status(201).json({
             message: "Job posted successfully",
-            job: data,
+            job: data.toJSON(),
         });
 
     } catch (err) {
@@ -79,36 +71,29 @@ export const getAllJobs = async (req, res) => {
     try {
         const { search, location, sort } = req.query;
 
-        let query = supabase
-            .from("jobs")
-            .select("*")
-            .eq("status", "open"); // Only show active jobs
+        const filter = { status: "open" }; // Only show active jobs
 
         // ✅ 1. Search by Title (Case-insensitive)
         if (search) {
-            query = query.ilike("title", `%${search}%`);
+            filter.title = { $regex: search, $options: "i" };
         }
 
         // ✅ 2. Filter by Location
         if (location) {
-            query = query.eq("location", location);
+            filter.location = location;
         }
 
         // ✅ 3. Sorting Logic
+        let sortOption = { created_at: -1 }; // Default: Newest first
         if (sort === "salary_high") {
-            query = query.order("salary", { ascending: false });
+            sortOption = { salary: -1 };
         } else if (sort === "salary_low") {
-            query = query.order("salary", { ascending: true });
-        } else {
-            // Default: Newest first
-            query = query.order("created_at", { ascending: false });
+            sortOption = { salary: 1 };
         }
 
-        const { data, error } = await query;
+        const data = await Job.find(filter).sort(sortOption);
 
-        if (error) return res.status(400).json({ message: error.message });
-
-        return res.status(200).json({ jobs: data });
+        return res.status(200).json({ jobs: data.map(j => j.toJSON()) });
     } catch (err) {
         return res.status(500).json({ message: "Internal server error" });
     }
@@ -118,19 +103,18 @@ export const getJobById = async (req, res) => {
     try {
         const { jobId } = req.params;
 
-        const { data, error } = await supabase
-            .from("jobs")
-            .select("*, recruiter:users!jobs_recruiter_id_fkey(id, name, profile_image)")
-            .eq("id", jobId)
-            .single();
+        const job = await Job.findById(jobId);
 
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
-
-        if (!data) {
+        if (!job) {
             return res.status(404).json({ message: "Job not found" });
         }
+
+        const recruiter = await User.findOne({ id: job.recruiter_id }).select("id name profile_image");
+
+        const data = {
+            ...job.toJSON(),
+            recruiter: recruiter ? { id: recruiter.id, name: recruiter.name, profile_image: recruiter.profile_image } : null,
+        };
 
         return res.status(200).json({ job: data });
 
@@ -148,15 +132,7 @@ export const cancelJob = async (req, res) => {
             return res.status(401).json({ message: "Unauthorized" });
         }
 
-        const { data, error } = await supabase
-            .from("jobs")
-            .select("*")
-            .eq("id", jobId)
-            .single();
-
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
+        const data = await Job.findById(jobId);
 
         if (!data) {
             return res.status(404).json({ message: "Job not found" });
@@ -174,14 +150,7 @@ export const cancelJob = async (req, res) => {
             });
         }
 
-        const { error: updateError } = await supabase
-            .from("jobs")
-            .update({ status: "cancelled" })
-            .eq("id", jobId);
-
-        if (updateError) {
-            return res.status(400).json({ message: updateError.message });
-        }
+        await Job.findByIdAndUpdate(jobId, { status: "cancelled" });
 
         return res.status(200).json({
             message: "Job cancelled successfully",
@@ -212,15 +181,7 @@ export const updateJob = async (req, res) => {
             return res.status(401).json({ message: "Unauthorized" });
         }
 
-        const { data: job, error } = await supabase
-            .from("jobs")
-            .select("*")
-            .eq("id", jobId)
-            .single();
-
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
+        const job = await Job.findById(jobId);
 
         if (!job) {
             return res.status(404).json({ message: "Job not found" });
@@ -278,20 +239,15 @@ export const updateJob = async (req, res) => {
             });
         }
 
-        const { data: updatedJob, error: updateError } = await supabase
-            .from("jobs")
-            .update(updates)
-            .eq("id", jobId)
-            .select()
-            .single();
-
-        if (updateError) {
-            return res.status(400).json({ message: updateError.message });
-        }
+        const updatedJob = await Job.findByIdAndUpdate(
+            jobId,
+            { $set: updates },
+            { new: true, runValidators: true }
+        );
 
         return res.status(200).json({
             message: "Job updated successfully",
-            job: updatedJob,
+            job: updatedJob.toJSON(),
         });
 
     } catch (err) {
@@ -308,18 +264,10 @@ export const getMyPostedJobs = async (req, res) => {
             return res.status(403).json({ message: "Only recruiters can view their posted jobs" });
         }
 
-        const { data, error } = await supabase
-            .from("jobs")
-            .select("*")
-            .eq("recruiter_id", user.id)
-            .order("created_at", { ascending: false }); // Newest jobs first
-
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
+        const data = await Job.find({ recruiter_id: user.id }).sort({ created_at: -1 });
 
         return res.status(200).json({
-            jobs: data || [],
+            jobs: data.map(j => j.toJSON()),
         });
 
     } catch (err) {
@@ -334,17 +282,13 @@ export const getDashboardStats = async (req, res) => {
 
         if (user.role === 'worker') {
             // Count my applications
-            const { count: totalApps } = await supabase
-                .from('applications')
-                .select('*', { count: 'exact', head: true })
-                .eq('worker_id', user.id);
+            const totalApps = await Application.countDocuments({ worker_id: user.id });
 
             // Count my accepted jobs
-            const { count: acceptedApps } = await supabase
-                .from('applications')
-                .select('*', { count: 'exact', head: true })
-                .eq('worker_id', user.id)
-                .eq('status', 'accepted');
+            const acceptedApps = await Application.countDocuments({
+                worker_id: user.id,
+                status: 'accepted',
+            });
 
             stats.totalApplications = totalApps || 0;
             stats.acceptedApplications = acceptedApps || 0;
@@ -352,24 +296,16 @@ export const getDashboardStats = async (req, res) => {
 
         else if (user.role === 'recruiter') {
             // Count my posted jobs
-            const { count: totalJobs } = await supabase
-                .from('jobs')
-                .select('*', { count: 'exact', head: true })
-                .eq('recruiter_id', user.id);
+            const totalJobs = await Job.countDocuments({ recruiter_id: user.id });
 
             // Count pending applications across all my jobs
-            const { data: myJobs } = await supabase
-                .from('jobs')
-                .select('id')
-                .eq('recruiter_id', user.id);
+            const myJobs = await Job.find({ recruiter_id: user.id }).select('_id');
+            const jobIds = myJobs.map(j => j._id);
 
-            const jobIds = myJobs.map(j => j.id);
-
-            const { count: pendingApps } = await supabase
-                .from('applications')
-                .select('*', { count: 'exact', head: true })
-                .in('job_id', jobIds)
-                .eq('status', 'pending');
+            const pendingApps = await Application.countDocuments({
+                job_id: { $in: jobIds },
+                status: 'pending',
+            });
 
             stats.totalPostedJobs = totalJobs || 0;
             stats.pendingReview = pendingApps || 0;

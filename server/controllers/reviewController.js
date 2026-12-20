@@ -1,4 +1,6 @@
-import supabase from "../utils/supabaseClient.js";
+import Job from "../models/Job.js";
+import Application from "../models/Application.js";
+import Review from "../models/Review.js";
 
 export const submitOrUpdateReview = async (req, res) => {
     try {
@@ -11,13 +13,9 @@ export const submitOrUpdateReview = async (req, res) => {
         }
 
         // 2. Verify Job Completion
-        const { data: job, error: jobError } = await supabase
-            .from("jobs")
-            .select("status, recruiter_id")
-            .eq("id", job_id)
-            .single();
+        const job = await Job.findById(job_id).select("status recruiter_id");
 
-        if (jobError || !job) return res.status(404).json({ message: "Job not found" });
+        if (!job) return res.status(404).json({ message: "Job not found" });
 
         if (job.status !== "completed") {
             return res.status(400).json({ message: "Reviews can only be submitted for completed jobs" });
@@ -26,39 +24,26 @@ export const submitOrUpdateReview = async (req, res) => {
         // 3. Security: Check if these people were actually involved in this job
         // If the reviewer is the recruiter, the reviewee must be an accepted worker
         // If the reviewer is a worker, the reviewee must be the job's recruiter
-        const { data: participation } = await supabase
-            .from("applications")
-            .select("id")
-            .eq("job_id", job_id)
-            .eq("status", "accepted")
-            .or(`worker_id.eq.${reviewer_id},worker_id.eq.${reviewee_id}`)
-            .single();
+        const participation = await Application.findOne({
+            job_id,
+            status: "accepted",
+            $or: [{ worker_id: reviewer_id }, { worker_id: reviewee_id }],
+        }).select("_id");
 
         if (!participation && job.recruiter_id !== reviewer_id) {
             return res.status(403).json({ message: "You were not part of this job" });
         }
 
         // 4. Upsert Review (Insert or Update if exists)
-        // Note: Requires a UNIQUE constraint on (job_id, reviewer_id, reviewee_id) in DB
-        const { data, error } = await supabase
-            .from("reviews")
-            .upsert({
-                job_id,
-                reviewer_id,
-                reviewee_id,
-                rating,
-                comment,
-            }, {
-                onConflict: "job_id, reviewer_id, reviewee_id"
-            })
-            .select()
-            .single();
-
-        if (error) return res.status(400).json({ message: error.message });
+        const data = await Review.findOneAndUpdate(
+            { job_id, reviewer_id, reviewee_id },
+            { $set: { rating, comment } },
+            { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        );
 
         return res.status(200).json({
             message: "Review saved successfully",
-            review: data
+            review: data.toJSON()
         });
 
     } catch (err) {
@@ -73,17 +58,13 @@ export const getMyReviewForJob = async (req, res) => {
         const { job_id, reviewee_id } = req.query;
         const reviewer_id = req.user.id;
 
-        const { data, error } = await supabase
-            .from("reviews")
-            .select("*")
-            .eq("job_id", job_id)
-            .eq("reviewer_id", reviewer_id)
-            .eq("reviewee_id", reviewee_id)
-            .single();
+        const data = await Review.findOne({
+            job_id,
+            reviewer_id,
+            reviewee_id,
+        });
 
-        if (error && error.code !== 'PGRST116') throw error; // Ignore "not found" error
-
-        return res.status(200).json({ review: data || null });
+        return res.status(200).json({ review: data ? data.toJSON() : null });
     } catch (err) {
         return res.status(500).json({ message: "Error fetching review" });
     }

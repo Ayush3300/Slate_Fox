@@ -1,4 +1,7 @@
-import supabase from "../utils/supabaseClient.js";
+import Application from "../models/Application.js";
+import Job from "../models/Job.js";
+import User from "../models/User.js";
+import Review from "../models/Review.js";
 
 export const applyToJob = async (req, res) => {
     try {
@@ -13,31 +16,22 @@ export const applyToJob = async (req, res) => {
             return res.status(403).json({ message: "Only workers can apply" });
         }
 
-        const { data: job } = await supabase
-            .from("jobs")
-            .select("id, status, capacity, max_applications")
-            .eq("id", jobId)
-            .single();
+        const job = await Job.findById(jobId).select("status capacity max_applications");
 
         if (!job || job.status !== "open") {
             return res.status(400).json({ message: "Job not available" });
         }
 
-        const { data: existing } = await supabase
-            .from("applications")
-            .select("*")
-            .eq("job_id", jobId)
-            .eq("worker_id", user.id)
-            .maybeSingle();
+        const existing = await Application.findOne({
+            job_id: jobId,
+            worker_id: user.id,
+        });
 
         if (existing) {
             return res.status(400).json({ message: "Already applied" });
         }
 
-        const { count: totalApplications } = await supabase
-            .from("applications")
-            .select("*", { count: "exact", head: true })
-            .eq("job_id", jobId);
+        const totalApplications = await Application.countDocuments({ job_id: jobId });
 
         if (totalApplications >= job.max_applications) {
             return res.status(400).json({
@@ -45,11 +39,10 @@ export const applyToJob = async (req, res) => {
             });
         }
 
-        const { count: acceptedCount } = await supabase
-            .from("applications")
-            .select("*", { count: "exact", head: true })
-            .eq("job_id", jobId)
-            .eq("status", "accepted");
+        const acceptedCount = await Application.countDocuments({
+            job_id: jobId,
+            status: "accepted",
+        });
 
         if (acceptedCount >= job.capacity) {
             return res.status(400).json({
@@ -57,24 +50,15 @@ export const applyToJob = async (req, res) => {
             });
         }
 
-        const { data, error } = await supabase
-            .from("applications")
-            .insert([
-                {
-                    job_id: jobId,
-                    worker_id: user.id,
-                    status: "pending",
-                },
-            ])
-            .select();
-
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
+        const data = await Application.create({
+            job_id: jobId,
+            worker_id: user.id,
+            status: "pending",
+        });
 
         return res.status(201).json({
             message: "Application submitted",
-            application: data,
+            application: [data.toJSON()],
         });
 
     } catch (err) {
@@ -86,38 +70,42 @@ export const getApplicationsByJob = async (req, res) => {
     try {
         const { jobId } = req.params;
 
-        // ✅ Efficient Bulk Fetch: Gets applications and worker reputation in ONE query
-        const { data: applications, error } = await supabase
-            .from("applications")
-            .select(`
-                *,
-                worker:worker_id (
-                    id, 
-                    name, 
-                    profile_image,
-                    reviews:reviews!reviewee_id (rating) 
-                )
-            `)
-            .eq("job_id", jobId);
+        // ✅ Efficient Bulk Fetch: Gets applications and worker reputation
+        const applications = await Application.find({ job_id: jobId });
+        const workerIds = [...new Set(applications.map(app => app.worker_id))];
 
-        if (error) throw error;
+        const [workers, reviews] = await Promise.all([
+            User.find({ id: { $in: workerIds } }).select("id name profile_image"),
+            Review.find({ reviewee_id: { $in: workerIds } }).select("reviewee_id rating"),
+        ]);
+
+        const workerMap = new Map(workers.map(w => [w.id, w.toJSON()]));
+        const reviewsByWorker = new Map();
+        for (const r of reviews) {
+            if (!reviewsByWorker.has(r.reviewee_id)) {
+                reviewsByWorker.set(r.reviewee_id, []);
+            }
+            reviewsByWorker.get(r.reviewee_id).push(r.rating);
+        }
 
         // ✅ REUSE LOGIC: Format the data exactly how your Profile Controller does
-        const formattedApps = applications.map(app => {
-            const reviews = app.worker?.reviews || [];
-            const reviewCount = reviews.length;
+        const formattedApps = applications.map(appDoc => {
+            const app = appDoc.toJSON();
+            const worker = workerMap.get(app.worker_id) || {};
+            const workerRatings = reviewsByWorker.get(app.worker_id) || [];
+            const reviewCount = workerRatings.length;
 
             // Calculate Average (Same logic as profile controller)
             const avgRating = reviewCount > 0
-                ? (reviews.reduce((sum, r) => sum + r.rating, 0) / reviewCount).toFixed(1)
+                ? (workerRatings.reduce((sum, r) => sum + r, 0) / reviewCount).toFixed(1)
                 : "0.0";
 
             return {
                 ...app,
                 worker: {
-                    id: app.worker.id,
-                    name: app.worker.name,
-                    profile_image: app.worker.profile_image,
+                    id: worker.id,
+                    name: worker.name,
+                    profile_image: worker.profile_image,
                     avgRating, // Now matches Profile data
                     reviewCount
                 }
@@ -139,14 +127,17 @@ export const getUserApplications = async (req, res) => {
             return res.status(403).json({ message: "Only workers can view this" });
         }
 
-        const { data, error } = await supabase
-            .from("applications")
-            .select("*, jobs(*)")
-            .eq("worker_id", user.id);
+        const apps = await Application.find({ worker_id: user.id }).populate("job_id");
 
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
+        const data = apps.map(appDoc => {
+            const app = appDoc.toJSON();
+            const jobObj = app.job_id && typeof app.job_id === "object" ? app.job_id : null;
+            return {
+                ...app,
+                job_id: jobObj ? jobObj.id : app.job_id,
+                jobs: jobObj,
+            };
+        });
 
         return res.status(200).json({ applications: data });
 
@@ -171,21 +162,13 @@ export const updateApplicationStatus = async (req, res) => {
             return res.status(403).json({ message: "Only recruiters can update" });
         }
 
-        const { data: application } = await supabase
-            .from("applications")
-            .select("job_id")
-            .eq("id", application_id)
-            .single();
+        const application = await Application.findById(application_id).select("job_id");
 
         if (!application) {
             return res.status(404).json({ message: "Application not found" });
         }
 
-        const { data: job } = await supabase
-            .from("jobs")
-            .select("recruiter_id, capacity")
-            .eq("id", application.job_id)
-            .single();
+        const job = await Job.findById(application.job_id).select("recruiter_id capacity status");
 
         if (!job || job.recruiter_id !== user.id) {
             return res.status(403).json({ message: "Not allowed" });
@@ -198,11 +181,10 @@ export const updateApplicationStatus = async (req, res) => {
         }
 
         if (status === "accepted") {
-            const { count: acceptedCount } = await supabase
-                .from("applications")
-                .select("*", { count: "exact", head: true })
-                .eq("job_id", application.job_id)
-                .eq("status", "accepted");
+            const acceptedCount = await Application.countDocuments({
+                job_id: application.job_id,
+                status: "accepted",
+            });
 
             if (acceptedCount >= job.capacity) {
                 return res.status(400).json({
@@ -211,20 +193,15 @@ export const updateApplicationStatus = async (req, res) => {
             }
         }
 
-        const { data, error } = await supabase
-            .from("applications")
-            .update({ status })
-            .eq("id", application_id)
-            .select()
-            .single();
-
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
+        const data = await Application.findByIdAndUpdate(
+            application_id,
+            { status },
+            { new: true, runValidators: true }
+        );
 
         return res.status(200).json({
             message: "Application updated",
-            application: data,
+            application: data.toJSON(),
         });
 
     } catch (err) {
@@ -246,16 +223,10 @@ export const cancelApplication = async (req, res) => {
         }
 
         // 1. Check if the application actually exists
-        const { data: existingApp, error: fetchError } = await supabase
-            .from("applications")
-            .select("id, status")
-            .eq("job_id", jobId)
-            .eq("worker_id", user.id)
-            .maybeSingle();
-
-        if (fetchError) {
-            return res.status(400).json({ message: fetchError.message });
-        }
+        const existingApp = await Application.findOne({
+            job_id: jobId,
+            worker_id: user.id,
+        }).select("status");
 
         if (!existingApp) {
             return res.status(404).json({ message: "Application not found" });
@@ -267,14 +238,7 @@ export const cancelApplication = async (req, res) => {
         }
 
         // 2. Delete the application
-        const { error: deleteError } = await supabase
-            .from("applications")
-            .delete()
-            .eq("id", existingApp.id);
-
-        if (deleteError) {
-            return res.status(400).json({ message: deleteError.message });
-        }
+        await Application.findByIdAndDelete(existingApp._id);
 
         return res.status(200).json({
             message: "Application cancelled successfully",

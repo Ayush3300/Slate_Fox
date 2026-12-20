@@ -1,4 +1,8 @@
-import supabase from "../utils/supabaseClient.js";
+import crypto from "crypto";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import User from "../models/User.js";
+import Review from "../models/Review.js";
 
 export const login = async (req, res) => {
     try {
@@ -10,33 +14,32 @@ export const login = async (req, res) => {
             });
         }
 
-        const { data, error } = await supabase.auth.signInWithPassword({
-            email,
-            password,
-        });
+        const dbUser = await User.findOne({ email: email.toLowerCase().trim() }).select("+password");
 
-        if (error) {
-            return res.status(401).json({ message: error.message });
-        }
-
-        const authUser = data.user;        
-
-        const { data: dbUser, error: dbError } = await supabase
-            .from("users")
-            .select("*")
-            .eq("id", authUser.id)
-            .single();
-
-        if (dbError || !dbUser) {
-            return res.status(404).json({
-                message: "User profile not found",
+        if (!dbUser) {
+            return res.status(401).json({
+                message: "Invalid email or password",
             });
         }
 
+        const isMatch = await bcrypt.compare(password, dbUser.password);
+
+        if (!isMatch) {
+            return res.status(401).json({
+                message: "Invalid email or password",
+            });
+        }
+
+        const access_token = jwt.sign(
+            { id: dbUser.id, role: dbUser.role },
+            process.env.JWT_SECRET,
+            { expiresIn: "7d" }
+        );
+
         return res.status(200).json({
             message: "Login successful",
-            user: dbUser,
-            access_token: data.session.access_token,
+            user: dbUser.toJSON(),
+            access_token,
         });
 
     } catch (err) {
@@ -56,44 +59,31 @@ export const signup = async (req, res) => {
             });
         }
 
-        const { data, error } = await supabase.auth.signUp({
-            email,
-            password,
-            options: {
-                data: { name, role, bio }
-            }
+        const normalizedEmail = email.toLowerCase().trim();
+        const existingUser = await User.findOne({ email: normalizedEmail });
+
+        if (existingUser) {
+            return res.status(400).json({
+                message: "User with this email already exists",
+            });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+
+        const user = await User.create({
+            id: crypto.randomUUID(),
+            name,
+            email: normalizedEmail,
+            password: hashedPassword,
+            phone,
+            role,
+            profile_image,
+            bio,
         });
-
-        if (error) {
-            return res.status(400).json({ message: error.message });
-        }
-
-        const user = data.user;
-
-        if (!user) {
-            return res.status(400).json({ message: "Signup failed" });
-        }
-
-        const { error: dbError } = await supabase.from("users").insert([
-            {
-                id: user.id,
-                name,
-                email,
-                phone,
-                role,
-                profile_image,
-                bio,
-            },
-        ]);
-
-        if (dbError) {
-            await supabase.auth.admin.deleteUser(user.id);
-            return res.status(400).json({ message: dbError.message });
-        }
 
         return res.status(201).json({
             message: "Account created successfully",
-            user,
+            user: user.toJSON(),
         });
 
     } catch (err) {
@@ -109,17 +99,13 @@ export const getCurrentUser = async (req, res) => {
             return res.status(401).json({message: "Unauthorized"});
         }
 
-        const {data, error} = await supabase
-            .from("users")
-            .select("*")
-            .eq("id", req.user.id)
-            .single();
+        const data = await User.findOne({ id: req.user.id });
 
-        if(error) {
-            return res.status(400).json({message: error.message});
+        if (!data) {
+            return res.status(404).json({ message: "User not found" });
         }
 
-        req.user = data;
+        req.user = data.toJSON();
 
         return res.status(200).json({
             user: req.user
@@ -136,17 +122,10 @@ export const getUserById = async (req, res) => {
         const { userId } = req.params;
 
         // Fetch User Info
-        const { data: userProfile } = await supabase
-            .from("users")
-            .select("*")
-            .eq("id", userId)
-            .single();
+        const userProfile = await User.findOne({ id: userId });
 
         // ✅ Calculate Average Rating
-        const { data: reviews } = await supabase
-            .from("reviews")
-            .select("rating")
-            .eq("reviewee_id", userId);
+        const reviews = await Review.find({ reviewee_id: userId }).select("rating");
 
         let avgRating = 0;
         if (reviews && reviews.length > 0) {
@@ -155,7 +134,7 @@ export const getUserById = async (req, res) => {
         }
 
         return res.status(200).json({
-            user: { ...userProfile, avgRating, reviewCount: reviews.length }
+            user: { ...(userProfile ? userProfile.toJSON() : {}), avgRating, reviewCount: reviews.length }
         });
     } catch (err) {
         return res.status(500).json({ message: "Error fetching profile" });
@@ -191,20 +170,19 @@ export const updateProfile = async (req, res) => {
             });
         }
 
-        const { data: updatedUser, error } = await supabase
-            .from("users")
-            .update(updates)
-            .eq("id", userId)
-            .select("id, name, email, phone, role, profile_image, bio")
-            .single();
+        const updatedUser = await User.findOneAndUpdate(
+            { id: userId },
+            { $set: updates },
+            { new: true, runValidators: true }
+        ).select("id name email phone role profile_image bio");
 
-        if (error) {
-            return res.status(400).json({ message: error.message });
+        if (!updatedUser) {
+            return res.status(404).json({ message: "User not found" });
         }
 
         return res.status(200).json({
             message: "Profile updated successfully",
-            user: updatedUser,
+            user: updatedUser.toJSON(),
         });
 
     } catch (err) {

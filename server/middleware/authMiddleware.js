@@ -1,4 +1,5 @@
-import supabase from "../utils/supabaseClient.js";
+import jwt from "jsonwebtoken";
+import User from "../models/User.js";
 
 export const requireAuth = async (req, res, next) => {
     try {
@@ -10,23 +11,20 @@ export const requireAuth = async (req, res, next) => {
 
         const token = authHeader?.split(" ")?.[1];
 
-        const { data, error } = await supabase.auth.getUser(token);
-
-        if (error || !data.user) {
+        let decoded;
+        try {
+            decoded = jwt.verify(token, process.env.JWT_SECRET);
+        } catch (err) {
             return res.status(401).json({ message: "Invalid token" });
         }
 
-        const { data: dbUser, error: dbError } = await supabase
-            .from("users")
-            .select("*")
-            .eq("id", data.user.id)
-            .single();
+        const dbUser = await User.findOne({ id: decoded.id });
 
-        if (dbError || !dbUser) {
+        if (!dbUser) {
             return res.status(401).json({ message: "User not found" });
         }
 
-        req.user = dbUser;
+        req.user = dbUser.toJSON();
 
         next();
 
